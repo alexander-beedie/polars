@@ -55,14 +55,10 @@ pub fn replace(s: &Series, old: &ListChunked, new: &ListChunked) -> PolarsResult
     validate_old(&old)?;
 
     let dtype = s.dtype();
-    let old = old.strict_cast(dtype)?;
+    let cast_old = old.strict_cast(dtype)?;
     let new = new.strict_cast(dtype)?;
-
-    if new.len() == 1 {
-        replace_by_single(s, &old, &new, s)
-    } else {
-        replace_by_multiple(s, old, new, s)
-    }
+    let (old, new) = filter_rounded_keys(&old, cast_old, new)?;
+    finish_replace(s, old, new, s)
 }
 
 /// Replace all values by different values.
@@ -115,14 +111,10 @@ pub fn replace_or_default(
         return default.broadcast_owned_to(s.len());
     }
 
-    let old = old.strict_cast(s.dtype())?;
+    let cast_old = old.strict_cast(s.dtype())?;
     let new = new.cast(&return_dtype)?;
-
-    if new.len() == 1 {
-        replace_by_single(s, &old, &new, &default)
-    } else {
-        replace_by_multiple(s, old, new, &default)
-    }
+    let (old, new) = filter_rounded_keys(&old, cast_old, new)?;
+    finish_replace(s, old, new, &default)
 }
 
 /// Replace all values by different values.
@@ -171,12 +163,19 @@ pub fn replace_strict(
         )
     }
 
-    let old = old.strict_cast(s.dtype())?;
-
+    let cast_old = old.strict_cast(s.dtype())?;
     let new = match return_dtype {
         Some(dtype) => new.strict_cast(&dtype)?,
         None => new,
     };
+    let (old, new) = filter_rounded_keys(&old, cast_old, new)?;
+    if old.is_empty() {
+        polars_ensure!(
+            s.null_count() == s.len(),
+            InvalidOperation: "incomplete mapping specified for `replace_strict`\n\nHint: Pass a `default` value to set unmapped values."
+        );
+        return Ok(Series::full_null(s.name().clone(), s.len(), new.dtype()));
+    }
 
     if new.len() == 1 {
         replace_by_single_strict(s, &old, &new)
@@ -192,6 +191,45 @@ fn validate_old(old: &Series) -> PolarsResult<()> {
         InvalidOperation: "`old` input for `replace` must not contain duplicates"
     );
     Ok(())
+}
+
+/// Discard numeric keys that change value when cast to the input dtype, with their paired values.
+fn filter_rounded_keys(
+    original: &Series,
+    cast: Series,
+    new: Series,
+) -> PolarsResult<(Series, Series)> {
+    let can_round = original.dtype() != cast.dtype()
+        && (original.dtype().is_float() || original.dtype().is_decimal())
+        && (cast.dtype().is_integer() || cast.dtype().is_decimal());
+    if can_round {
+        let kept = cast.cast(original.dtype())?.equal_missing(original)?;
+        if !kept.all() {
+            if new.len() != 1 {
+                validate_new(&new, original)?;
+            }
+            return Ok((
+                cast.filter(&kept)?,
+                if new.len() == 1 {
+                    new
+                } else {
+                    new.filter(&kept)?
+                },
+            ));
+        }
+    }
+    Ok((cast, new))
+}
+
+fn finish_replace(s: &Series, old: Series, new: Series, default: &Series) -> PolarsResult<Series> {
+    if old.is_empty() {
+        return default.clone().broadcast_owned_to(s.len());
+    }
+    if new.len() == 1 {
+        replace_by_single(s, &old, &new, default)
+    } else {
+        replace_by_multiple(s, old, new, default)
+    }
 }
 
 // Fast path for replacing by a single value
@@ -217,7 +255,7 @@ fn replace_by_single_strict(s: &Series, old: &Series, new: &Series) -> PolarsRes
 
     // Transfer validity from `mask` to `out`.
     if mask.null_count() > 0 {
-        out = out.zip_with(&mask, &Series::new_null(PlSmallStr::EMPTY, s.len()))?
+        out = out.zip_with(&mask, &Series::full_null(PlSmallStr::EMPTY, 1, out.dtype()))?
     }
     Ok(out)
 }

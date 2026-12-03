@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal as D
 from typing import Any
 
 import pytest
@@ -258,6 +259,56 @@ def test_replace_duplicates_old(old: list[int], new: int | list[int]) -> None:
         match="`old` input for `replace` must not contain duplicates",
     ):
         s.replace(old, new)
+
+
+def test_replace_numeric_keys_rounded_by_cast() -> None:
+    s = pl.Series([2, 3])
+    old = pl.Series([2.5, 3.0, 2.0])
+    assert_series_equal(s.replace(old, [10, 20, 30]), pl.Series([30, 20]))
+    assert_series_equal(s.replace(old[0], 9), s)
+    assert_series_equal(s.replace_strict(old, [10, 20, 30]), pl.Series([30, 20]))
+    assert_series_equal(
+        s.replace_strict(old[:2], [10, 20], default=0), pl.Series([0, 20])
+    )
+    assert s.replace_strict(old[0], 9, default=0).to_list() == [0, 0]
+    with pytest.raises(InvalidOperationError, match="incomplete mapping"):
+        s.replace_strict(old[:2], [10, 20])
+    with pytest.raises(InvalidOperationError, match="same length"):
+        s.replace(old[:2], [10, 20, 30])
+    with pytest.raises(
+        InvalidOperationError, match="conversion from `str` to `i64` failed"
+    ):
+        s.replace(old[0], "bad")
+    with pytest.raises(
+        InvalidOperationError, match="conversion from `str` to `i64` failed"
+    ):
+        s.replace_strict(old, ["bad", "1", "2"], return_dtype=pl.Int64)
+    nested = pl.Series([3, None])
+    assert nested.replace_strict(old[:2], [["unused"], ["ok"]]).to_list() == [
+        ["ok"],
+        None,
+    ]
+    nulls = pl.Series([None], dtype=pl.Int64)
+    assert_series_equal(
+        nulls.replace_strict(old[0], 9, return_dtype=pl.Int64),
+        pl.Series([None], dtype=pl.Int64),
+    )
+
+
+def test_replace_numeric_key_precision_and_float_matching() -> None:
+    f32 = pl.Series([0.1, 0.2], dtype=pl.Float32)
+    assert_series_equal(f32.replace(0.1, 9.0), pl.Series([9.0, 0.2], dtype=pl.Float32))
+    integers = pl.Series([2, 3])
+    keys = pl.Series([D("2.5"), D("3"), D("2")])
+    assert_series_equal(integers.replace(keys, [10, 20, 30]), pl.Series([30, 20]))
+    assert_series_equal(
+        integers.replace_strict(keys[:2], [10, 20], default=0), pl.Series([0, 20])
+    )
+    decimal = pl.Series([D("2.5"), D("2.6")], dtype=pl.Decimal(10, 1))
+    keys = pl.Series([D("2.55"), D("2.60")], dtype=pl.Decimal(10, 2))
+    values = pl.Series([D("9.0"), D("8.0")], dtype=pl.Decimal(10, 1))
+    expected = pl.Series([D("2.5"), D("8.0")], dtype=pl.Decimal(10, 1))
+    assert_series_equal(decimal.replace(keys, values), expected)
 
 
 def test_replace_duplicates_new() -> None:
