@@ -32,6 +32,7 @@ from polars.datatypes.classes import (
     Null,
     Object,
     String,
+    Struct,
     Time,
     Unknown,
 )
@@ -64,6 +65,12 @@ def parse_into_dtype(input: Any) -> PolarsDataType:
         return _parse_forward_ref_into_dtype(input)
     elif isinstance(input, UnionType) or get_origin(input) is Union:
         return _parse_union_type_into_dtype(input)
+    elif isinstance(input, dict):
+        if not input:
+            msg = "cannot parse empty dict into Polars data type"
+            raise TypeError(msg) from None
+        fields = {k: parse_into_dtype(v) for k, v in input.items()}
+        return Struct(fields)
     else:
         return parse_py_type_into_dtype(input)
 

@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from polars._typing import (
         PolarsDataType,
         PythonDataType,
-        SchemaDict,
+        StructFieldDataType,
         TimeUnit,
     )
 
@@ -1319,7 +1319,7 @@ class Field:
     name: str
     dtype: PolarsDataType
 
-    def __init__(self, name: str, dtype: PolarsDataType) -> None:
+    def __init__(self, name: str, dtype: StructFieldDataType) -> None:
         self.name = name
         self.dtype = polars.datatypes.parse_into_dtype(dtype)
 
@@ -1374,7 +1374,9 @@ class Struct(NestedType):
 
     fields: list[Field]
 
-    def __init__(self, fields: Sequence[Field] | SchemaDict) -> None:
+    def __init__(
+        self, fields: Sequence[Field] | Mapping[str, StructFieldDataType]
+    ) -> None:
         if isinstance(fields, Mapping):
             self.fields = [Field(name, dtype) for name, dtype in fields.items()]
         else:

@@ -65,6 +65,17 @@ def test_parse_into_dtype_enum_ints_19724() -> None:
         parse_into_dtype(PythonEnum)
 
 
+def test_parse_into_dtype_dict() -> None:
+    result = parse_into_dtype({"a": pl.Int8, "b": {"c": pl.String}})
+    expected = pl.Struct({"a": pl.Int8(), "b": pl.Struct({"c": pl.String()})})
+    assert_dtype_equal(result, expected)
+
+
+def test_parse_into_dtype_empty_dict() -> None:
+    with pytest.raises(TypeError, match="cannot parse empty dict"):
+        parse_into_dtype({})
+
+
 @pytest.mark.parametrize(
     ("input", "expected"),
     [

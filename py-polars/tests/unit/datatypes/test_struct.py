@@ -108,6 +108,21 @@ def test_struct_hashes() -> None:
     assert len({hash(tp) for tp in (dtypes)}) == 3
 
 
+def test_struct_init_nested_dict() -> None:
+    dtype = pl.Struct({"a": pl.Int8, "b": {"c": pl.String, "d": {"e": pl.Binary}}})
+    expected = pl.Struct(
+        {
+            "a": pl.Int8,
+            "b": pl.Struct({"c": pl.String, "d": pl.Struct({"e": pl.Binary})}),
+        }
+    )
+    assert dtype == expected
+    assert pl.Field("b", {"c": pl.String}) == pl.Field("b", pl.Struct({"c": pl.String}))
+
+    s = pl.Series([{"a": 1, "b": {"c": "x", "d": {"e": b"y"}}}], dtype=dtype)
+    assert s.dtype == expected
+
+
 @pytest.mark.may_fail_cloud  # reason: eager construct (map_elements)
 def test_struct_unnesting() -> None:
     df_base = pl.DataFrame({"a": [1, 2]})

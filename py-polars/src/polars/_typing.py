@@ -188,6 +188,7 @@ SchemaDefinition: TypeAlias = (
     | Sequence[str | tuple[str, PolarsDataType | PythonDataType | None]]
 )
 SchemaDict: TypeAlias = Mapping[str, PolarsDataType]
+StructFieldDataType: TypeAlias = Union[PolarsDataType, "dict[str, StructFieldDataType]"]
 
 NumericLiteral: TypeAlias = Union[int, float, "Decimal"]
 TemporalLiteral: TypeAlias = Union["date", "time", "datetime", "timedelta"]
@@ -612,6 +613,7 @@ __all__ = [
     "SingleNameSelector",
     "SizeUnit",
     "StartBy",
+    "StructFieldDataType",
     "SyncOnCloseMethod",
     "TemporalLiteral",
     "TimeUnit",
