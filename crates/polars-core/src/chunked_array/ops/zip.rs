@@ -85,7 +85,8 @@ where
         // Broadcast both.
         let ret = if if_true.len() == 1 && if_false.len() == 1 {
             match (if_true.get(0), if_false.get(0)) {
-                (None, None) => ChunkedArray::full_null_like(if_true, mask.len()),
+                (None, None) => ChunkedArray::full_null_like(if_true, mask.len())
+                    .match_chunks(mask.chunk_lengths()),
                 (None, Some(_)) => combine_validities_chunked(
                     &if_false.new_from_index(0, mask.len()),
                     mask,
@@ -217,17 +218,8 @@ impl ChunkZip<StructType> for StructChunked {
         mask: &BooleanChunked,
         other: &ChunkedArray<StructType>,
     ) -> PolarsResult<ChunkedArray<StructType>> {
-        let min_length = self.length.min(mask.length).min(other.length);
-        let max_length = self.length.max(mask.length).max(other.length);
-
-        let length = if min_length == 0 { 0 } else { max_length };
-
-        debug_assert!(self.length == 1 || self.length == length);
-        debug_assert!(mask.length == 1 || mask.length == length);
-        debug_assert!(other.length == 1 || other.length == length);
-
-        let mut if_true: Cow<ChunkedArray<StructType>> = Cow::Borrowed(self);
-        let mut if_false: Cow<ChunkedArray<StructType>> = Cow::Borrowed(other);
+        let length =
+            broadcast_len([self.length, mask.length, other.length]).context(SHAPE_MISMATCH_STR)?;
 
         // Special case. In this case, we know what to do.
         // @TODO: Optimization. If all mask values are the same, select one of the two.
@@ -244,22 +236,26 @@ impl ChunkZip<StructType> for StructChunked {
             });
         }
 
-        // align_chunks_ternary can only align chunks if:
-        // - Each chunkedarray only has 1 chunk
-        // - Each chunkedarray has an equal length (i.e. is broadcasted)
-        //
-        // Therefore, we broadcast only those that are necessary to be broadcasted.
-        let needs_broadcast =
-            if_true.chunks().len() > 1 || if_false.chunks().len() > 1 || mask.chunks().len() > 1;
-        if needs_broadcast && length > 1 {
-            if_true = self.broadcast_to(length)?;
-            if_false = other.broadcast_to(length)?;
-        }
-
-        let if_true = if_true.as_ref();
-        let if_false = if_false.as_ref();
-
-        let (if_true, if_false, mask) = align_chunks_ternary(if_true, if_false, mask);
+        // Align the chunks of the full-length inputs only: the field zips broadcast a unit-length
+        // side, and broadcasting it here would copy its (possibly nested) value into every row.
+        // `align_chunks_binary` takes the mask first so that mismatched boundaries rechunk the
+        // mask, not the struct.
+        let (if_true, if_false, mask) = match (self.length == length, other.length == length) {
+            (true, true) => align_chunks_ternary(self, other, mask),
+            (true, false) => {
+                let (mask, if_true) = align_chunks_binary(mask, self);
+                (if_true, Cow::Borrowed(other), mask)
+            },
+            (false, true) => {
+                let (mask, if_false) = align_chunks_binary(mask, other);
+                (Cow::Borrowed(self), if_false, mask)
+            },
+            (false, false) => (
+                Cow::Borrowed(self),
+                Cow::Borrowed(other),
+                Cow::Borrowed(mask),
+            ),
+        };
 
         // Prepare the boolean arrays such that Null maps to false.
         // This prevents every field doing that.
@@ -324,37 +320,8 @@ impl ChunkZip<StructType> for StructChunked {
                 (1, 1) if length != 1 => {
                     match (if_true.null_count() == 0, if_false.null_count() == 0) {
                         (true, true) => None,
-                        (false, true) => {
-                            if mask.chunks().len() == 1 {
-                                let m = mask.chunks()[0]
-                                    .as_any()
-                                    .downcast_ref::<BooleanArray>()
-                                    .unwrap()
-                                    .values();
-                                Some(!m)
-                            } else {
-                                rechunk_bitmaps(
-                                    length,
-                                    mask.downcast_iter()
-                                        .map(|m| (m.len(), Some(m.values().clone()))),
-                                )
-                            }
-                        },
-                        (true, false) => {
-                            if mask.chunks().len() == 1 {
-                                let m = mask.chunks()[0]
-                                    .as_any()
-                                    .downcast_ref::<BooleanArray>()
-                                    .unwrap()
-                                    .values();
-                                Some(m.clone())
-                            } else {
-                                rechunk_bitmaps(
-                                    length,
-                                    mask.downcast_iter().map(|m| (m.len(), Some(!m.values()))),
-                                )
-                            }
-                        },
+                        (false, true) => Some(!mask.rechunk().downcast_as_array().values()),
+                        (true, false) => Some(mask.rechunk().downcast_as_array().values().clone()),
                         (false, false) => Some(Bitmap::new_zeroed(length)),
                     }
                 },

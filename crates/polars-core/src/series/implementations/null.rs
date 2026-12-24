@@ -1,6 +1,8 @@
 use std::any::Any;
 
+use polars_error::PolarsContext;
 use polars_error::constants::LENGTH_LIMIT_MSG;
+use polars_utils::broadcast::broadcast_len;
 
 use self::compare_inner::TotalOrdInner;
 use super::*;
@@ -85,17 +87,19 @@ impl PrivateSeries for NullChunked {
 
     #[cfg(feature = "zip_with")]
     fn zip_with_same_type(&self, mask: &BooleanChunked, other: &Series) -> PolarsResult<Series> {
-        let len = match (self.len(), mask.len(), other.len()) {
-            (a, b, c) if a == b && b == c => a,
-            (1, a, b) | (a, 1, b) | (a, b, 1) if a == b => a,
-            (a, 1, 1) | (1, a, 1) | (1, 1, a) => a,
-            (_, 0, _) => 0,
-            _ => {
-                polars_bail!(ShapeMismatch: "shapes of `self`, `mask` and `other` are not suitable for `zip_with` operation")
-            },
-        };
-
-        Ok(Self::new(self.name().clone(), len).into_series())
+        let len = broadcast_len([self.len(), mask.len(), other.len()]).context(
+            "shapes of `self`, `mask` and `other` are not suitable for `zip_with` operation",
+        )?;
+        let mut out = Self::new(self.name().clone(), len);
+        // Keep a full-length mask's chunks like the other dtypes' zips, so that a `Null` field
+        // doesn't make a multi-chunk `Struct` zip rechunk every other field.
+        if mask.len() == len && mask.chunks().len() > 1 {
+            out.chunks = mask
+                .chunk_lengths()
+                .map(|n| polars_arrow::array::NullArray::new(ArrowDataType::Null, n).boxed())
+                .collect();
+        }
+        Ok(out.into_series())
     }
 
     fn into_total_ord_inner<'a>(&'a self) -> Box<dyn TotalOrdInner + 'a> {
