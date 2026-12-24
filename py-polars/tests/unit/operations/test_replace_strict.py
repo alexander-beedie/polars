@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from decimal import Decimal
+from functools import partial
 from typing import Any
 
 import pytest
@@ -14,6 +16,15 @@ def test_replace_strict_incomplete_mapping() -> None:
 
     with pytest.raises(InvalidOperationError, match="incomplete mapping"):
         lf.select(pl.col("a").replace_strict({2: 200, 3: 300})).collect()
+
+
+def test_replace_strict_keys_collide_after_cast() -> None:
+    for values in ([1, 2], [1]):
+        with pytest.raises(InvalidOperationError, match="duplicates"):
+            pl.Series(values).replace_strict([1.1, 1.2], [10, 20])
+
+    with pytest.raises(InvalidOperationError, match="duplicates"):
+        pl.Series([1]).replace_strict([1.1, 1.2], [10, 20], default=0)
 
 
 def test_replace_strict_incomplete_mapping_null_raises() -> None:
@@ -147,6 +158,97 @@ def test_replace_strict_enum_to_new_enum() -> None:
     assert_series_equal(result, expected)
 
 
+def test_replace_strict_used_categories() -> None:
+    cats = pl.Categories.random()
+    dtype = pl.Categorical(cats)
+
+    lf = pl.LazyFrame({"s": ["a", "b", None]}, schema={"s": dtype})
+    lf_one = lf.head(1)
+
+    per_row = pl.Series(["unused", "b", "a"])
+    replace = pl.col("s").replace_strict
+    replace_cat = partial(replace, return_dtype=dtype)
+
+    def check(
+        frame: pl.LazyFrame,
+        expr: pl.Expr,
+        expected: list[Any],
+        out_dtype: pl.DataType = dtype,
+    ) -> None:
+        result = frame.select(expr).collect()
+        assert result["s"].to_list() == expected
+        assert result.schema == {"s": out_dtype}
+
+    check(lf, replace({"x": "1", "a": "2", "b": "3"}), ["2", "3", None], pl.String())
+    check(lf, replace({"x": "1", "y": "2"}, default="0"), ["0"] * 3, pl.String())
+    check(lf, replace_cat({"x": "y", "a": "b", "b": "a"}), ["b", "a", None])
+    check(lf, replace_cat({None: "a", "a": "b", "b": "a"}), ["b", "a", "a"])
+    check(lf, replace_cat({"x": "y", "a": "b"}, default="a"), ["b", "a", "a"])
+    check(lf, replace_cat("x", "y", default="a"), ["a"] * 3)
+    check(lf, replace_cat({"a": "a"}, default=per_row), ["a", "b", "a"])
+    check(lf, replace_cat({"a": None, "b": "a"}, default=per_row), [None, "a", "a"])
+    check(lf_one, replace_cat({"a": "a", "x": "unused"}, default="x"), ["a"])
+
+    nulls = pl.LazyFrame({"s": [None, None]}, schema={"s": dtype})
+    check(nulls, replace_cat("x", "y"), [None, None])
+    check(nulls, replace(["x", None], 9), [9, 9], pl.Int32())
+    check(nulls, replace(["a", None], 9), [9, 9], pl.Int32())
+    check(
+        nulls,
+        replace(["x", "y"], [1, 2], return_dtype=pl.Int16),
+        [None, None],
+        pl.Int16(),
+    )
+    for mapping in ({}, {"a": "x"}):
+        check(lf.head(0), replace_cat(mapping, default="unused"), [])
+
+    lf_one_null = pl.LazyFrame({"s": ["a", None]}, schema={"s": dtype})
+    for nested_dtype in (pl.List(pl.Int64), pl.Array(pl.Int64, 1)):
+        expr = replace(["a", "x"], [[1], [2]], return_dtype=nested_dtype)
+        check(lf_one_null, expr, [[1], None], nested_dtype)
+
+    for expr in [replace({"x": "ignored", "a": "b"}), replace_cat("x", "ignored")]:
+        with pytest.raises(InvalidOperationError, match="incomplete mapping"):
+            lf.select(expr).collect()
+
+    with pytest.raises(InvalidOperationError, match="duplicates"):
+        lf_one.select(replace(["x", "x"], [1, 2], default=0)).collect()
+
+    assert cats.to_series().to_list() == ["a", "b"]
+
+    # Nested `new` values, and an unused `default`, are still cast and checked in full.
+    nested = pl.Struct({"c": dtype, "n": pl.UInt8})
+    new = [{"c": "a", "n": 1}, {"c": "y", "n": 300}]
+    ints = pl.LazyFrame({"s": [1, 2]})
+    for frame, expr in [
+        (lf_one, replace(["a", "x"], new, return_dtype=nested)),
+        (ints, replace([1, 2], [3, 4], default=b"x", return_dtype=pl.Int64)),
+    ]:
+        with pytest.raises(InvalidOperationError, match=r"failed|not supported"):
+            frame.select(expr).collect()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["__POLARS_REPLACE_OLD", "__POLARS_REPLACE_NEW", "__POLARS_REPLACE_MASK"],
+)
+def test_replace_strict_reserved_name(name: str) -> None:
+    dtype = pl.Categorical(pl.Categories.random())
+    s = pl.Series(name, ["a", "b"], dtype=dtype)
+    for mapping, expected in (
+        ({"a": 1, "b": 2}, [1, 2]),
+        ({"a": 1, "b": None}, [1, None]),
+    ):
+        result = s.replace_strict(mapping)
+        assert result.name == name
+        assert result.to_list() == expected
+    with pytest.raises(InvalidOperationError, match="incomplete mapping"):
+        s.head(1).replace_strict("x", 5)
+
+    out = pl.Series(name, [None], dtype=dtype).replace_strict("x", 5)
+    assert_series_equal(out, pl.Series(name, [None], dtype=pl.Int32))
+
+
 def test_replace_strict_int_to_int_null() -> None:
     df = pl.DataFrame({"int": [None, 1, None, 3]}, schema={"int": pl.Int16})
     mapping = {3: None}
@@ -189,6 +291,68 @@ def test_replace_strict_empty_mapping_default() -> None:
     result = df.select(pl.col("int").replace_strict(mapping, default=pl.lit("A")))
     expected = pl.DataFrame({"int": ["A", "A", "A", "A"]})
     assert_frame_equal(result, expected)
+    empty = pl.Series([], dtype=pl.Int64).replace_strict(
+        {}, default=[1], return_dtype=pl.List
+    )
+    assert empty.dtype == pl.List(pl.Int64)
+
+
+def test_replace_strict_pruned_lists() -> None:
+    # Pruning unknown keys keeps the replacement dtype, even for an empty slice.
+    s = pl.Series(["a"] + [None] * 99, dtype=pl.Categorical(pl.Categories.random()))
+    value = 2**53 + 1
+    for keys, replacements, default, expected in (
+        (["a", "x"], [[value], [1]], [0.5], pl.Series([[value]])),
+        (["a", "x"], [None, [1]], [1.5], pl.Series([], dtype=pl.List(pl.Int64))),
+        (["x", "y"], [[1.2], [2.3]], [1], pl.Series([[1.0]])),
+        ([None, "x"], [[[1]], [[2]]], ["d"], pl.Series([["d"]])),
+    ):
+        result = s.head(len(expected)).replace_strict(
+            keys, replacements, default=default, return_dtype=pl.List
+        )
+        assert_series_equal(result, expected)
+
+    payload = list(range(2048))
+    old, new = ["a", "x"], [payload, payload]
+    result = s[1:].replace_strict(old, new)
+    assert result.to_list() == [None] * 99
+    assert result.estimated_size() < len(payload) * 8
+
+    null_list = pl.Series([None], dtype=pl.List(pl.Float64))
+    structs = [{"x": payload}] * 2
+    # A multi-chunk input takes the Struct zip's chunk-alignment path.
+    chunked = pl.concat([s.head(50), s.tail(50)], rechunk=False)
+    for result in (
+        chunked.replace_strict(old, structs).struct.field("x"),
+        s.replace_strict(old, new, default=None),
+        s.replace_strict([None, "x"], [None, [1]], default=payload),
+        s.replace_strict(None, None, default=payload),
+        s.replace_strict(old, new, default=null_list, return_dtype=pl.List),
+        s.replace_strict(old, structs, default=None).struct.field("x"),
+        s.replace_strict(old, structs, default=pl.lit({"x": None})).struct.field("x"),
+    ):
+        assert result.to_list() == [payload] + [None] * 99
+        assert result.estimated_size() < len(payload) * 16
+
+    for new_str, default_str in (("0.1", "1e37"), ("1e37", "0.1")):
+        with pytest.raises(
+            InvalidOperationError,
+            match=r"conversion from `decimal\[38,0\]` to `decimal\[38,1\]` failed",
+        ):
+            s.head(1).replace_strict(
+                {"x": [Decimal(new_str)]},
+                default=[Decimal(default_str)],
+                return_dtype=pl.List,
+            )
+
+
+def test_replace_strict_single_replacement_with_nulls() -> None:
+    s = pl.Series([1, None, 1])
+    result = s.replace_strict(1, 7)
+    assert result.to_list() == [7, None, 7]
+    assert result.n_unique() == 2
+    assert s.replace_strict([1, None], 7).to_list() == [7] * 3
+    assert s.replace_strict(1, [[1, 2]]).to_list() == [[1, 2], None, [1, 2]]
 
 
 def test_replace_strict_int_to_int_df() -> None:

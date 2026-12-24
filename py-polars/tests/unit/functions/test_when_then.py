@@ -760,6 +760,37 @@ def test_struct_when_then_broadcasting_combinations_19122(
     )
 
 
+struct_values = pl.Series("a", [{"x": 5}, None, {"x": 7}, {"x": 8}], pl.Struct)
+chunked_values = pl.concat([struct_values[:3], struct_values[3:]], rechunk=False)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        (some_scalar, none_scalar),
+        (none_scalar, some_scalar),
+        (some_scalar, some_scalar),
+        (none_scalar, pl.col.a),
+        (some_scalar, struct_values),
+        (pl.col.a, some_scalar),
+        (chunked_values, none_scalar),
+        (pl.col.a, chunked_values),
+    ],
+)
+def test_struct_when_then_multi_chunk(values: tuple[Any, Any]) -> None:
+    # Unit-length sides aren't broadcast before a multi-chunk zip; the result must match
+    # the single-chunk frame.
+    lv, rv = values
+    df = pl.DataFrame(
+        {"a": [{"x": 1}, None, {"x": 3}, {"x": 4}], "m": [True, None, False, True]},
+        schema={"a": pl.Struct({"x": pl.Int64}), "m": pl.Boolean},
+    )
+    chunked = pl.concat([df.head(1), df.tail(3)], rechunk=False)
+    assert chunked.n_chunks() == 2
+    expr = pl.when("m").then(lv).otherwise(rv).alias("a")
+    assert_frame_equal(chunked.select(expr), df.select(expr))
+
+
 @pytest.mark.may_fail_cloud  # reason str.to_decimal is an eager construct
 def test_when_then_to_decimal_18375() -> None:
     df = pl.DataFrame({"a": ["1.23", "4.56"]})

@@ -8,6 +8,8 @@ mod binning;
 mod bitwise;
 #[cfg(feature = "business")]
 mod business;
+#[cfg(all(feature = "dtype-categorical", feature = "is_in"))]
+mod categorical;
 mod clip;
 #[cfg(feature = "cum_agg")]
 mod cum_agg;

@@ -226,9 +226,6 @@ impl ChunkZip<StructType> for StructChunked {
         debug_assert!(mask.length == 1 || mask.length == length);
         debug_assert!(other.length == 1 || other.length == length);
 
-        let mut if_true: Cow<ChunkedArray<StructType>> = Cow::Borrowed(self);
-        let mut if_false: Cow<ChunkedArray<StructType>> = Cow::Borrowed(other);
-
         // Special case. In this case, we know what to do.
         // @TODO: Optimization. If all mask values are the same, select one of the two.
         if mask.length == 1 {
@@ -244,22 +241,24 @@ impl ChunkZip<StructType> for StructChunked {
             });
         }
 
-        // align_chunks_ternary can only align chunks if:
-        // - Each chunkedarray only has 1 chunk
-        // - Each chunkedarray has an equal length (i.e. is broadcasted)
-        //
-        // Therefore, we broadcast only those that are necessary to be broadcasted.
-        let needs_broadcast =
-            if_true.chunks().len() > 1 || if_false.chunks().len() > 1 || mask.chunks().len() > 1;
-        if needs_broadcast && length > 1 {
-            if_true = self.broadcast_to(length)?;
-            if_false = other.broadcast_to(length)?;
-        }
-
-        let if_true = if_true.as_ref();
-        let if_false = if_false.as_ref();
-
-        let (if_true, if_false, mask) = align_chunks_ternary(if_true, if_false, mask);
+        // Align the chunks of the full-length inputs only: the field zips broadcast a unit-length
+        // side, and broadcasting it here would copy its (possibly nested) value into every row.
+        let (if_true, if_false, mask) = match (self.length == length, other.length == length) {
+            (true, true) => align_chunks_ternary(self, other, mask),
+            (true, false) => {
+                let (if_true, mask) = align_chunks_binary(self, mask);
+                (if_true, Cow::Borrowed(other), mask)
+            },
+            (false, true) => {
+                let (if_false, mask) = align_chunks_binary(other, mask);
+                (Cow::Borrowed(self), if_false, mask)
+            },
+            (false, false) => (
+                Cow::Borrowed(self),
+                Cow::Borrowed(other),
+                Cow::Borrowed(mask),
+            ),
+        };
 
         // Prepare the boolean arrays such that Null maps to false.
         // This prevents every field doing that.
@@ -335,8 +334,7 @@ impl ChunkZip<StructType> for StructChunked {
                             } else {
                                 rechunk_bitmaps(
                                     length,
-                                    mask.downcast_iter()
-                                        .map(|m| (m.len(), Some(m.values().clone()))),
+                                    mask.downcast_iter().map(|m| (m.len(), Some(!m.values()))),
                                 )
                             }
                         },
@@ -351,7 +349,8 @@ impl ChunkZip<StructType> for StructChunked {
                             } else {
                                 rechunk_bitmaps(
                                     length,
-                                    mask.downcast_iter().map(|m| (m.len(), Some(!m.values()))),
+                                    mask.downcast_iter()
+                                        .map(|m| (m.len(), Some(m.values().clone()))),
                                 )
                             }
                         },
