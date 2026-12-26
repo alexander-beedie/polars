@@ -111,10 +111,6 @@ impl CompressedDataPage {
         self.num_nulls
     }
 
-    pub fn null_count(&self) -> Option<usize> {
-        self.header().null_count()
-    }
-
     /// Decodes the raw statistics into a statistics
     pub fn statistics(&self) -> Option<ParquetResult<Statistics>> {
         match &self.header {
@@ -519,8 +515,13 @@ pub fn split_buffer_v2(
     rep_level_buffer_length: usize,
     def_level_buffer_length: usize,
 ) -> ParquetResult<EncodedSplitBuffer<'_>> {
-    let (rep, buffer) = buffer.split_at(rep_level_buffer_length);
-    let (def, values) = buffer.split_at(def_level_buffer_length);
+    let err = || ParquetError::oos("The levels of a V2 page are longer than the page");
+    let (rep, buffer) = buffer
+        .split_at_checked(rep_level_buffer_length)
+        .ok_or_else(err)?;
+    let (def, values) = buffer
+        .split_at_checked(def_level_buffer_length)
+        .ok_or_else(err)?;
 
     Ok(EncodedSplitBuffer { rep, def, values })
 }

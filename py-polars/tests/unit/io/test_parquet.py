@@ -7947,6 +7947,110 @@ def test_is_in_null_needle_page_without_validity(
     )
 
 
+@pytest.mark.parametrize(
+    ("values", "absent", "options"),
+    [
+        (list(range(1000)), -1, {}),
+        (list(range(1000)), -1, {"use_dictionary": False}),
+        (
+            list(range(1000)),
+            -1,
+            {"use_dictionary": False, "column_encoding": {"x": "DELTA_BINARY_PACKED"}},
+        ),
+        (
+            [f"s{i}" for i in range(1000)],
+            "",
+            {
+                "use_dictionary": False,
+                "column_encoding": {"x": "DELTA_LENGTH_BYTE_ARRAY"},
+            },
+        ),
+    ],
+)
+@pytest.mark.parametrize("compression", ["none", "snappy"])
+def test_v2_page_header_claims_no_nulls(
+    tmp_path: Path,
+    values: list[Any],
+    absent: Any,
+    options: dict[str, Any],
+    compression: str,
+) -> None:
+    # The definition levels place the values, so they decide which rows are null when
+    # a V2 page header claims there are none.
+    x = [None if i % 20 == 0 else v for i, v in enumerate(values)]
+    table = pa.table({"idx": pa.array(range(1000), pa.int32()), "x": x})
+    path = tmp_path / "v2_no_nulls.parquet"
+    pq.write_table(
+        table,
+        path,
+        compression=compression,
+        data_page_version="2.0",
+        write_statistics=False,
+        **options,
+    )
+    # `num_values` 1000, `num_nulls` 50, `num_rows` 1000
+    header = b"\x15\xd0\x0f\x15\x64\x15\xd0\x0f"
+    data = bytearray(path.read_bytes())
+    assert data.count(header) == 1
+    data[data.index(header) + 4] = 0x00
+    path.write_bytes(data)
+
+    expected = pl.DataFrame(table)
+    assert_frame_equal(pl.read_parquet(path), expected)
+    scan = pl.scan_parquet(path)
+    assert_frame_equal(scan.head(5).collect(), expected.head(5))
+    assert_frame_equal(scan.slice(10, 6).collect(), expected.slice(10, 6))
+    mask = pl.col("idx") % 3 == 0
+    assert_frame_equal(
+        pl.scan_parquet(path, parallel="prefiltered").filter(mask).collect(),
+        expected.filter(mask),
+    )
+    # Predicates skip pages without nulls, which need the levels to show none.
+    for pred in (
+        pl.col("x").is_null(),
+        pl.col("x").is_null() | (pl.col("x") == absent),
+    ):
+        assert_frame_equal(scan.filter(pred).collect(), expected.filter(pred))
+
+
+@pytest.mark.parametrize(
+    ("data_page_version", "def_len", "msg"),
+    [
+        ("2.0", 63, "levels of a V2 page are longer than the page"),
+        ("2.0", 0, "fewer definition levels than values"),
+        ("1.0", 0, "fewer definition levels than values"),
+    ],
+)
+def test_page_definition_levels_length_mismatch_raises(
+    tmp_path: Path, data_page_version: str, def_len: int, msg: str
+) -> None:
+    path = tmp_path / "levels.parquet"
+    pq.write_table(
+        pa.table({"x": [1, 2, 3, 4]}),
+        path,
+        compression="none",
+        data_page_version=data_page_version,
+        use_dictionary=False,
+        write_statistics=False,
+    )
+    if data_page_version == "2.0":
+        # `num_values` 4, `num_nulls` 0, `num_rows` 4, `encoding` PLAIN, and the
+        # zigzag-encoded length of the 2 bytes of definition levels
+        levels = b"\x15\x08\x15\x00\x15\x08\x15\x00\x15\x04"
+        patched = levels[:-1] + bytes([2 * def_len])
+    else:
+        # the 4-byte length of the definition levels, then their RLE run of 4 ones
+        levels = b"\x02\x00\x00\x00\x08\x01"
+        patched = def_len.to_bytes(4, "little") + levels[4:]
+    data = path.read_bytes()
+    assert data.count(levels) == 1
+    path.write_bytes(data.replace(levels, patched))
+    scan = pl.scan_parquet(path)
+    for query in (scan, scan.filter(pl.col("x").is_null())):
+        with pytest.raises(pl.exceptions.ComputeError, match=msg):
+            query.collect()
+
+
 def _write_patched_parquet(
     tbl: pa.Table, patches: dict[bytes, bytes], **kwargs: Any
 ) -> io.BytesIO:
