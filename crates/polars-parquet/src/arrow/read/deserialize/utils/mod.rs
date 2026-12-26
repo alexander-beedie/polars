@@ -51,10 +51,9 @@ impl<'a, D: Decoder> State<'a, D> {
         let mut page_validity = None;
 
         // The definition levels place the values, so a V2 header's null count can't stand in
-        // for them. Levels that are all RLE runs of valid values give no page_validity.
+        // for them. All-valid levels give no page_validity.
         if is_optional {
-            let pv = page_validity_decoder(page)?;
-            page_validity = decode_page_validity(pv, None)?;
+            page_validity = decode_page_validity(split_buffer(page)?.def, page.num_values())?;
         }
 
         let translation = D::Translation::new(decoder, page, dict, page_validity.as_ref())?;
@@ -140,14 +139,6 @@ pub(super) fn check_mask_rows(
     Ok(())
 }
 
-pub(crate) type PageValidity<'a> = HybridRleDecoder<'a>;
-
-pub(crate) fn page_validity_decoder(page: &DataPage) -> ParquetResult<PageValidity<'_>> {
-    let validity = split_buffer(page)?.def;
-    let decoder = hybrid_rle::HybridRleDecoder::new(validity, 1, page.num_values());
-    Ok(decoder)
-}
-
 /// Whether a page is known to have no nulls without decompressing it. Required pages have none.
 /// Of optional pages, only V2 headers count nulls, and their uncompressed definition levels must
 /// show none too, as the levels place the values.
@@ -164,8 +155,7 @@ fn has_no_nulls(page: &CompressedDataPage) -> ParquetResult<bool> {
     let rep_len = header.repetition_levels_byte_length.try_into()?;
     let def_len = header.definition_levels_byte_length.try_into()?;
     let def = split_buffer_v2(&page.buffer, rep_len, def_len)?.def;
-    let levels = HybridRleDecoder::new(def, 1, page.num_values());
-    Ok(decode_page_validity(levels, None)?.is_none())
+    Ok(decode_page_validity(def, page.num_values())?.is_none())
 }
 
 pub(crate) fn unspecialized_decode<T: Default>(
@@ -697,10 +687,7 @@ impl<D: Decoder> PageDecoder<D> {
             let (result, time) = option_time(self.metrics.is_some(), || {
                 // Handle the case where column is held equal to Null. This can be the same for all
                 // non-nested columns.
-                if matches!(
-                    p.predicate.as_specialized(),
-                    Some(SpecializedParquetColumnExpr::Equal(ParquetScalar::Null)),
-                ) {
+                if pred_is_eq_null {
                     if state.is_optional
                         && let Some(v) = &state.page_validity
                     {
@@ -1038,18 +1025,11 @@ pub(crate) fn decode_hybrid_rle_into_bitmap(
     Ok(())
 }
 
-pub(crate) fn decode_page_validity(
-    mut page_validity: HybridRleDecoder<'_>,
-    limit: Option<usize>,
-) -> ParquetResult<Option<Bitmap>> {
-    assert!(page_validity.num_bits() <= 1);
-
+fn decode_page_validity(def: &[u8], num_values: usize) -> ParquetResult<Option<Bitmap>> {
+    let mut page_validity = HybridRleDecoder::new(def, 1, num_values);
     let mut num_ones = 0;
 
     let mut bm = BitmapBuilder::new();
-    let limit = limit.unwrap_or(page_validity.len());
-    page_validity.limit_to(limit);
-    let num_values = page_validity.len();
 
     // If all values are valid anyway, we will return a None so don't allocate until we disprove
     // that that is the case.
@@ -1083,5 +1063,5 @@ pub(crate) fn decode_page_validity(
             "a page has fewer definition levels than values",
         ));
     }
-    Ok(Some(bm.freeze()))
+    Ok(freeze_validity(bm))
 }
