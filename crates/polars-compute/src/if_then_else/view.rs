@@ -132,9 +132,14 @@ impl IfThenElseKernel for BinaryViewArray {
                 builder.extend_non_null_views_unchecked(views.into_iter(), combined_buffers.deref())
             };
         }
-        builder
-            .freeze_with_dtype(if_true.dtype().clone())
-            .with_validity(validity)
+        let out = builder.freeze_with_dtype(if_true.dtype().clone());
+        // Sparse selections should not retain mostly unused source buffers.
+        let out = if out.total_bytes_len() < out.total_buffer_len() / 4 {
+            out.gc()
+        } else {
+            out
+        };
+        out.with_validity(validity)
     }
 
     fn if_then_else_broadcast_true(

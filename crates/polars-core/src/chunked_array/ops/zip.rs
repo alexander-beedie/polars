@@ -71,12 +71,16 @@ where
                     .clone()
                     .with_validity_typed(combine(a.validity(), Some(&bm)));
             }
+            let valid = a.len() - a.null_count();
+            let selected = a
+                .validity()
+                .map_or_else(|| bm.set_bits(), |v| v.num_intersections_with(&bm));
             let selected = if null_on_true {
-                bm.unset_bits()
+                valid - selected
             } else {
-                bm.set_bits()
+                selected
             };
-            if selected == m.len() {
+            if selected > 0 && selected == valid {
                 return a.clone();
             }
             let null = T::Array::full_null(m.len(), a.dtype().clone());

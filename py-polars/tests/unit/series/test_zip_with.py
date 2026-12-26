@@ -177,12 +177,38 @@ def test_zip_with_sparse_scalar_nested(
     assert field.estimated_size() < 5 * scalar_size
     chunks = field.get_chunks()
     if isinstance(item, (str, bytes)):
-        buffers = [c.to_arrow(compat_level=pl.CompatLevel.newest()).buffers()[2] for c in chunks]
+        compat = pl.CompatLevel.newest()
+        buffers = [c.to_arrow(compat_level=compat).buffers()[2] for c in chunks]
         assert buffers[0].address == buffers[1].address
         if full_length:
-            original = some.struct.field("items").to_arrow(compat_level=pl.CompatLevel.newest())
+            original = some.struct.field("items").to_arrow(compat_level=compat)
             assert buffers[0].address == original.buffers()[2].address
         assert field.to_arrow().buffers()[2].size == 4 * len(item)
     elif full_length and item_dtype == pl.List(pl.Int64):
         original = some.struct.field("items").to_arrow().values.buffers()[1]
         assert chunks[0].to_arrow().values.buffers()[1].address == original.address
+
+
+def test_zip_with_nested_null_preserves_children() -> None:
+    source = pl.Series("x", [list(range(1024))] * 7 + [None])
+    mask = source.is_not_null()
+    result = source.zip_with(mask, pl.Series([None], dtype=source.dtype))
+    assert result.to_list() == source.to_list()
+    source_buffer = source.to_arrow().values.buffers()[1]
+    result_buffer = result.to_arrow().values.buffers()[1]
+    assert result_buffer.address == source_buffer.address
+
+
+def test_zip_with_sparse_contiguous_views() -> None:
+    pa = pytest.importorskip("pyarrow")
+    values = [f"{i:04d}" + "x" * 60 for i in range(64)]
+    source = pl.from_arrow(pa.array(values))
+    mask = pl.concat([pl.Series([True] + [False] * 31)] * 2, rechunk=False)
+    result = source.zip_with(mask, pl.Series([None] * len(source), dtype=pl.String))
+    assert result[0] == values[0]
+    assert result[32] == values[32]
+    assert result.null_count() == 62
+    compat = pl.CompatLevel.newest()
+    chunks = result.get_chunks()
+    buffers = [c.to_arrow(compat_level=compat).buffers()[2] for c in chunks]
+    assert [b.size for b in buffers] == [64, 64]
