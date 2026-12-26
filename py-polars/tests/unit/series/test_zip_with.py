@@ -189,26 +189,30 @@ def test_zip_with_sparse_scalar_nested(
         assert chunks[0].to_arrow().values.buffers()[1].address == original.address
 
 
-def test_zip_with_nested_null_preserves_children() -> None:
-    source = pl.Series("x", [list(range(1024))] * 7 + [None])
-    mask = source.is_not_null()
+@pytest.mark.parametrize("last", [None, []])
+def test_zip_with_nested_null_preserves_children(last: list[int] | None) -> None:
+    source = pl.Series("x", [list(range(1024))] * 7 + [last])
+    mask = source.list.len() > 0
     result = source.zip_with(mask, pl.Series([None], dtype=source.dtype))
-    assert result.to_list() == source.to_list()
+    assert result.to_list() == [list(range(1024))] * 7 + [None]
     source_buffer = source.to_arrow().values.buffers()[1]
     result_buffer = result.to_arrow().values.buffers()[1]
     assert result_buffer.address == source_buffer.address
 
 
-def test_zip_with_sparse_contiguous_views() -> None:
+@pytest.mark.parametrize("cut", [2, 3])
+@pytest.mark.parametrize("fallback", [[None], [None] * 64, ["z" * 64], ["ok"]])
+def test_zip_with_sparse_contiguous_views(cut: int, fallback: list[str | None]) -> None:
     pa = pytest.importorskip("pyarrow")
     values = [f"{i:04d}" + "x" * 60 for i in range(64)]
     source = pl.from_arrow(pa.array(values))
-    mask = pl.concat([pl.Series([True] + [False] * 31)] * 2, rechunk=False)
-    result = source.zip_with(mask, pl.Series([None] * len(source), dtype=pl.String))
-    assert result[0] == values[0]
-    assert result[32] == values[32]
-    assert result.null_count() == 62
+    mask = pl.Series([True, True] + [False] * 62)
+    mask = mask[:cut].append(mask[cut:])
+    result = source.zip_with(mask, pl.Series(fallback, dtype=pl.String))
+    assert result.to_list() == values[:2] + [fallback[0]] * 62
     compat = pl.CompatLevel.newest()
     chunks = result.get_chunks()
-    buffers = [c.to_arrow(compat_level=compat).buffers()[2] for c in chunks]
-    assert [b.size for b in buffers] == [64, 64]
+    buffers = [
+        b for c in chunks for b in c.to_arrow(compat_level=compat).buffers()[2:] if b
+    ]
+    assert sum(b.size for b in buffers) <= 256

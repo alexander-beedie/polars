@@ -1,12 +1,10 @@
 use std::mem::MaybeUninit;
-use std::ops::Deref;
-use std::sync::Arc;
 
 use polars_arrow::array::{Array, BinaryViewArray, MutablePlBinary, Utf8ViewArray, View};
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::datatypes::ArrowDataType;
 use polars_buffer::Buffer;
-use polars_utils::aliases::{InitHashMaps, PlHashSet};
+use polars_utils::aliases::{InitHashMaps, PlHashMap};
 
 use super::IfThenElseKernel;
 use crate::if_then_else::scalar::if_then_else_broadcast_both_scalar_64;
@@ -29,9 +27,53 @@ fn make_buffer_and_views<const N: usize>(
     (views, buf)
 }
 
-fn has_duplicate_buffers(bufs: &[Buffer<u8>]) -> bool {
-    let mut seen = PlHashSet::new();
-    bufs.iter().any(|buf| !seen.insert(buf.as_ptr()))
+fn finish_views(
+    dtype: ArrowDataType,
+    mut views: Vec<View>,
+    buffers: &[Buffer<u8>],
+    validity: Option<Bitmap>,
+) -> BinaryViewArray {
+    let mut used = vec![0usize; buffers.len()];
+    for (i, view) in views.iter_mut().enumerate() {
+        if validity.as_ref().is_some_and(|bits| !bits.get_bit(i)) {
+            *view = View::default();
+        }
+        if !view.is_inline() {
+            let count = &mut used[view.buffer_idx as usize];
+            *count = (*count).saturating_add(view.length as usize);
+        }
+    }
+
+    let mut builder = MutablePlBinary::new();
+    let mut indexes = vec![None; buffers.len()];
+    let mut shared = PlHashMap::new();
+    for (i, buffer) in buffers.iter().enumerate() {
+        if used[i] > 0 && used[i] >= buffer.len() / 4 {
+            indexes[i] = Some(
+                *shared
+                    .entry((buffer.as_ptr(), buffer.len()))
+                    .or_insert_with(|| builder.push_buffer(buffer.clone())),
+            );
+        }
+    }
+    for view in &mut views {
+        if !view.is_inline() {
+            let i = view.buffer_idx as usize;
+            if let Some(index) = indexes[i] {
+                view.buffer_idx = index;
+            } else {
+                let start = view.offset as usize;
+                let bytes = &buffers[i][start..start + view.length as usize];
+                *view = builder.push_value_into_buffer(bytes);
+            }
+        }
+    }
+    let buffers = builder.freeze().data_buffers().clone();
+    // SAFETY: Each non-inline view points to an original shared buffer or bytes just written
+    // by the builder; invalid views were cleared and validity still matches the views.
+    unsafe {
+        BinaryViewArray::new_unchecked_unknown_md(dtype, views.into(), buffers, validity, None)
+    }
 }
 
 fn broadcast_one(
@@ -47,12 +89,20 @@ fn broadcast_one(
         mask.unset_bits()
     };
     if selected == 0 {
-        return array.clone();
+        if array.data_buffers().is_empty() {
+            return array.clone();
+        }
+        return finish_views(
+            array.dtype().clone(),
+            array.views().clone().to_vec(),
+            array.data_buffers(),
+            array.validity().cloned(),
+        );
     }
 
     let ([scalar_view], scalar_buffer) =
         make_buffer_and_views([scalar], array.data_buffers().len() as u32);
-    let buffers: Arc<_> = array
+    let buffers: Vec<_> = array
         .data_buffers()
         .iter()
         .cloned()
@@ -71,17 +121,7 @@ fn broadcast_one(
         super::if_then_else_validity(mask, array.validity(), None)
     };
 
-    let mut builder = MutablePlBinary::with_capacity(views.len());
-    unsafe {
-        if array.null_count() == array.len() || has_duplicate_buffers(array.data_buffers()) {
-            builder.extend_non_null_views_unchecked_dedupe(views.into_iter(), buffers.deref())
-        } else {
-            builder.extend_non_null_views_unchecked(views.into_iter(), buffers.deref())
-        }
-    }
-    builder
-        .freeze_with_dtype(array.dtype().clone())
-        .with_validity(validity)
+    finish_views(array.dtype().clone(), views, &buffers, validity)
 }
 
 impl IfThenElseKernel for BinaryViewArray {
@@ -90,7 +130,6 @@ impl IfThenElseKernel for BinaryViewArray {
     fn if_then_else(mask: &Bitmap, if_true: &Self, if_false: &Self) -> Self {
         let combined_buffers;
         let false_buffer_idx_offset: u32;
-        let mut has_duplicate_bufs = false;
         if Buffer::is_same_buffer(if_true.data_buffers(), if_false.data_buffers()) {
             // Share exact same buffers, no need to combine.
             combined_buffers = if_true.data_buffers().clone();
@@ -101,7 +140,6 @@ impl IfThenElseKernel for BinaryViewArray {
             let false_buffers = if_false.data_buffers().iter().cloned();
 
             combined_buffers = true_buffers.chain(false_buffers).collect();
-            has_duplicate_bufs = has_duplicate_buffers(&combined_buffers);
             false_buffer_idx_offset = if_true.data_buffers().len() as u32;
         }
 
@@ -115,31 +153,7 @@ impl IfThenElseKernel for BinaryViewArray {
 
         let validity = super::if_then_else_validity(mask, if_true.validity(), if_false.validity());
 
-        let mut builder = MutablePlBinary::with_capacity(views.len());
-
-        if if_true.null_count() == if_true.len()
-            || if_false.null_count() == if_false.len()
-            || has_duplicate_bufs
-        {
-            unsafe {
-                builder.extend_non_null_views_unchecked_dedupe(
-                    views.into_iter(),
-                    combined_buffers.deref(),
-                )
-            };
-        } else {
-            unsafe {
-                builder.extend_non_null_views_unchecked(views.into_iter(), combined_buffers.deref())
-            };
-        }
-        let out = builder.freeze_with_dtype(if_true.dtype().clone());
-        // Sparse selections should not retain mostly unused source buffers.
-        let out = if out.total_bytes_len() < out.total_buffer_len() / 4 {
-            out.gc()
-        } else {
-            out
-        };
-        out.with_validity(validity)
+        finish_views(if_true.dtype().clone(), views, &combined_buffers, validity)
     }
 
     fn if_then_else_broadcast_true(

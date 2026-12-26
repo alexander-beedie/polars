@@ -53,8 +53,8 @@ where
     T::Array: for<'a> IfThenElseKernel<Scalar<'a> = T::Physical<'a>>,
 {
     let dtype = ca.dtype();
-    let variable_width = (dtype.is_string() || dtype.is_binary() || dtype.is_nested())
-        && dtype.byte_width().is_none();
+    let view = dtype.is_string() || dtype.is_binary();
+    let variable_width = (view || dtype.is_nested()) && dtype.byte_width().is_none();
     let combine = if null_on_true {
         combine_validities_and_not
     } else {
@@ -80,7 +80,7 @@ where
             } else {
                 selected
             };
-            if selected > 0 && selected == valid {
+            if selected > 0 && selected == valid && !view {
                 return a.clone();
             }
             let null = T::Array::full_null(m.len(), a.dtype().clone());
@@ -102,6 +102,12 @@ fn zip_with_scalar<T: PolarsDataType>(
 where
     T::Array: for<'a> IfThenElseKernel<Scalar<'a> = T::Physical<'a>>,
 {
+    if values.dtype().is_string() || values.dtype().is_binary() {
+        let trues = mask.num_trues();
+        if (scalar_on_true && trues == 0) || (!scalar_on_true && trues == mask.len()) {
+            return align_chunks_binary(mask, values).1.into_owned();
+        }
+    }
     let Some(value) = scalar.get(0) else {
         return combine_validities_chunked(values, mask, scalar_on_true);
     };

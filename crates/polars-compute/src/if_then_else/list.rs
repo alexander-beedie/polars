@@ -2,12 +2,31 @@ use polars_arrow::array::builder::{ShareStrategy, StaticArrayBuilder, make_build
 use polars_arrow::array::{Array, ArrayCollectIterExt, ListArray, ListArrayBuilder};
 use polars_arrow::bitmap::Bitmap;
 
-use super::{IfThenElseKernel, if_then_else_extend};
+use super::{IfThenElseKernel, if_then_else_extend, if_then_else_validity};
 
 impl IfThenElseKernel for ListArray<i64> {
     type Scalar<'a> = Box<dyn Array>;
 
     fn if_then_else(mask: &Bitmap, if_true: &Self, if_false: &Self) -> Self {
+        let values = if if_true.null_count() == mask.len() && if_true.values().is_empty() {
+            Some((if_false, true))
+        } else if if_false.null_count() == mask.len() && if_false.values().is_empty() {
+            Some((if_true, false))
+        } else {
+            None
+        };
+        if let Some((values, null_on_true)) = values {
+            let offsets = values.offsets().as_slice();
+            if mask.iter().enumerate().all(|(i, selected)| {
+                selected != null_on_true || !values.is_valid(i) || offsets[i] == offsets[i + 1]
+            }) {
+                return values.clone().with_validity(if_then_else_validity(
+                    mask,
+                    if_true.validity(),
+                    if_false.validity(),
+                ));
+            }
+        }
         let inner_dt = if_true.dtype().inner_dtype().unwrap();
         let mut builder = ListArrayBuilder::new(if_true.dtype().clone(), make_builder(inner_dt));
         builder.reserve(mask.len());
