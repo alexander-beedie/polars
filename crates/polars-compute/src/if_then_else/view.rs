@@ -30,15 +30,58 @@ fn make_buffer_and_views<const N: usize>(
 }
 
 fn has_duplicate_buffers(bufs: &[Buffer<u8>]) -> bool {
-    let mut has_duplicate_buffers = false;
-    let mut bufset = PlHashSet::new();
-    for buf in bufs {
-        if !bufset.insert(buf.as_ptr()) {
-            has_duplicate_buffers = true;
-            break;
+    let mut seen = PlHashSet::new();
+    bufs.iter().any(|buf| !seen.insert(buf.as_ptr()))
+}
+
+fn broadcast_one(
+    mask: &Bitmap,
+    scalar: &[u8],
+    array: &BinaryViewArray,
+    scalar_on_true: bool,
+) -> BinaryViewArray {
+    assert_eq!(mask.len(), array.len());
+    let selected = if scalar_on_true {
+        mask.set_bits()
+    } else {
+        mask.unset_bits()
+    };
+    if selected == 0 {
+        return array.clone();
+    }
+
+    let ([scalar_view], scalar_buffer) =
+        make_buffer_and_views([scalar], array.data_buffers().len() as u32);
+    let buffers: Arc<_> = array
+        .data_buffers()
+        .iter()
+        .cloned()
+        .chain(scalar_buffer)
+        .collect();
+    let views = super::if_then_else_loop_broadcast_false(
+        scalar_on_true,
+        mask,
+        array.views(),
+        scalar_view,
+        if_then_else_broadcast_false_view_64,
+    );
+    let validity = if scalar_on_true {
+        super::if_then_else_validity(mask, None, array.validity())
+    } else {
+        super::if_then_else_validity(mask, array.validity(), None)
+    };
+
+    let mut builder = MutablePlBinary::with_capacity(views.len());
+    unsafe {
+        if array.null_count() == array.len() || has_duplicate_buffers(array.data_buffers()) {
+            builder.extend_non_null_views_unchecked_dedupe(views.into_iter(), buffers.deref())
+        } else {
+            builder.extend_non_null_views_unchecked(views.into_iter(), buffers.deref())
         }
     }
-    has_duplicate_buffers
+    builder
+        .freeze_with_dtype(array.dtype().clone())
+        .with_validity(validity)
 }
 
 impl IfThenElseKernel for BinaryViewArray {
@@ -74,7 +117,10 @@ impl IfThenElseKernel for BinaryViewArray {
 
         let mut builder = MutablePlBinary::with_capacity(views.len());
 
-        if has_duplicate_bufs {
+        if if_true.null_count() == if_true.len()
+            || if_false.null_count() == if_false.len()
+            || has_duplicate_bufs
+        {
             unsafe {
                 builder.extend_non_null_views_unchecked_dedupe(
                     views.into_iter(),
@@ -96,37 +142,7 @@ impl IfThenElseKernel for BinaryViewArray {
         if_true: Self::Scalar<'_>,
         if_false: &Self,
     ) -> Self {
-        // It's cheaper if we put the false buffers first, that way we don't need to modify any views in the loop.
-        let false_buffers = if_false.data_buffers().iter().cloned();
-        let true_buffer_idx_offset: u32 = if_false.data_buffers().len() as u32;
-        let ([true_view], true_buffer) = make_buffer_and_views([if_true], true_buffer_idx_offset);
-        let combined_buffers: Arc<_> = false_buffers.chain(true_buffer).collect();
-
-        let views = super::if_then_else_loop_broadcast_false(
-            true, // Invert the mask so we effectively broadcast true.
-            mask,
-            if_false.views(),
-            true_view,
-            if_then_else_broadcast_false_view_64,
-        );
-
-        let validity = super::if_then_else_validity(mask, None, if_false.validity());
-
-        let mut builder = MutablePlBinary::with_capacity(views.len());
-
-        unsafe {
-            if has_duplicate_buffers(&combined_buffers) {
-                builder.extend_non_null_views_unchecked_dedupe(
-                    views.into_iter(),
-                    combined_buffers.deref(),
-                )
-            } else {
-                builder.extend_non_null_views_unchecked(views.into_iter(), combined_buffers.deref())
-            }
-        }
-        builder
-            .freeze_with_dtype(if_false.dtype().clone())
-            .with_validity(validity)
+        broadcast_one(mask, if_true, if_false, true)
     }
 
     fn if_then_else_broadcast_false(
@@ -134,37 +150,7 @@ impl IfThenElseKernel for BinaryViewArray {
         if_true: &Self,
         if_false: Self::Scalar<'_>,
     ) -> Self {
-        // It's cheaper if we put the true buffers first, that way we don't need to modify any views in the loop.
-        let true_buffers = if_true.data_buffers().iter().cloned();
-        let false_buffer_idx_offset: u32 = if_true.data_buffers().len() as u32;
-        let ([false_view], false_buffer) =
-            make_buffer_and_views([if_false], false_buffer_idx_offset);
-        let combined_buffers: Arc<_> = true_buffers.chain(false_buffer).collect();
-
-        let views = super::if_then_else_loop_broadcast_false(
-            false,
-            mask,
-            if_true.views(),
-            false_view,
-            if_then_else_broadcast_false_view_64,
-        );
-
-        let validity = super::if_then_else_validity(mask, if_true.validity(), None);
-
-        let mut builder = MutablePlBinary::with_capacity(views.len());
-        unsafe {
-            if has_duplicate_buffers(&combined_buffers) {
-                builder.extend_non_null_views_unchecked_dedupe(
-                    views.into_iter(),
-                    combined_buffers.deref(),
-                )
-            } else {
-                builder.extend_non_null_views_unchecked(views.into_iter(), combined_buffers.deref())
-            }
-        };
-        builder
-            .freeze_with_dtype(if_true.dtype().clone())
-            .with_validity(validity)
+        broadcast_one(mask, if_false, if_true, false)
     }
 
     fn if_then_else_broadcast_both(
@@ -173,8 +159,15 @@ impl IfThenElseKernel for BinaryViewArray {
         if_true: Self::Scalar<'_>,
         if_false: Self::Scalar<'_>,
     ) -> Self {
+        let selected = mask.set_bits();
+        let if_true = if selected == 0 { &[] } else { if_true };
+        let if_false = if selected == mask.len() {
+            &[]
+        } else {
+            if_false
+        };
         let ([true_view, false_view], buffer) = make_buffer_and_views([if_true, if_false], 0);
-        let buffers: Arc<_> = buffer.into_iter().collect();
+        let buffers = buffer.into_iter().collect();
         let views = super::if_then_else_loop_broadcast_both(
             mask,
             true_view,
@@ -182,15 +175,11 @@ impl IfThenElseKernel for BinaryViewArray {
             if_then_else_broadcast_both_scalar_64,
         );
 
-        let mut builder = MutablePlBinary::with_capacity(views.len());
+        // SAFETY: Each view is inline or points into the sole buffer at index 0, with offsets
+        // created by make_buffer_and_views.
         unsafe {
-            if has_duplicate_buffers(&buffers) {
-                builder.extend_non_null_views_unchecked_dedupe(views.into_iter(), buffers.deref())
-            } else {
-                builder.extend_non_null_views_unchecked(views.into_iter(), buffers.deref())
-            }
-        };
-        builder.freeze_with_dtype(dtype)
+            BinaryViewArray::new_unchecked_unknown_md(dtype, views.into(), buffers, None, None)
+        }
     }
 }
 
@@ -294,5 +283,29 @@ pub fn if_then_else_broadcast_false_view_64(
     for (i, t) in if_true.iter().enumerate() {
         let src = if (mask >> i) & 1 != 0 { t } else { &if_false };
         out[i] = MaybeUninit::new(*src);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_shares_buffers() {
+        let scalar = b"long-enough-value";
+        let nulls = BinaryViewArray::new_null(ArrowDataType::BinaryView, 4);
+        let mask = Bitmap::from_iter([true, false, true, false]);
+        let out = broadcast_one(&mask, scalar, &nulls, true);
+        assert_eq!(out.data_buffers()[0].len(), scalar.len());
+        assert_eq!(out.views()[1].length, 0);
+        let out = broadcast_one(&Bitmap::new_zeroed(4), scalar, &nulls, true);
+        assert_eq!(out.views().as_ptr(), nulls.views().as_ptr());
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn broadcast_checks_length_before_shortcut() {
+        let nulls = BinaryViewArray::new_null(ArrowDataType::BinaryView, 3);
+        broadcast_one(&Bitmap::new_zeroed(2), b"x", &nulls, true);
     }
 }

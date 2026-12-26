@@ -66,10 +66,22 @@ def test_zip_with_null_values() -> None:
             pl.concat([pl.Series([True])] * 2, rechunk=False),
             pl.Series([{"a": 2}] * 3),
         ),
+        (
+            pl.Series([None], dtype=pl.List(pl.Int64)),
+            pl.Series([True] * 3),
+            pl.Series([[1], [2]]),
+        ),
         # A `Null` zip has no values to check.
         (pl.Series([None] * 3), pl.Series([], dtype=pl.Boolean), pl.Series([None] * 2)),
     ],
-    ids=["int", "struct-no-fields", "unit-mask", "multi-chunk-mask", "null-empty-mask"],
+    ids=[
+        "int",
+        "struct-no-fields",
+        "unit-mask",
+        "multi-chunk-mask",
+        "nested-null-shape",
+        "null-empty-mask",
+    ],
 )
 def test_zip_with_length_mismatch(
     s1: pl.Series, mask: pl.Series, s2: pl.Series
@@ -126,3 +138,51 @@ def test_zip_with_struct_multi_chunk_mask(left: str, right: str) -> None:
     # `b` is null in both unit-length sides and `c` is a `Null` field: neither may make
     # the struct rechunk its other fields.
     assert result.n_chunks() == 2
+
+
+@pytest.mark.parametrize(
+    ("item_dtype", "item"),
+    [
+        (pl.List(pl.Int64), list(range(1024))),
+        (pl.Array(pl.List(pl.Int64), 1), [list(range(1024))]),
+        (pl.Array(pl.String, 1), ["x" * 16384]),
+        (pl.String, "x" * 16384),
+        (pl.Binary, b"x" * 16384),
+    ],
+    ids=["list", "array-list", "array-string", "string", "binary"],
+)
+@pytest.mark.parametrize("full_length", [False, True])
+@pytest.mark.parametrize("value_on_left", [True, False])
+def test_zip_with_sparse_scalar_nested(
+    item_dtype: pl.DataType, item: object, full_length: bool, value_on_left: bool
+) -> None:
+    some = pl.Series([{"items": item}], dtype=pl.Struct({"items": item_dtype}))
+    null = pl.Series([{"items": None}], dtype=some.dtype)
+    mask = pl.concat(
+        [
+            pl.Series([True, True] if value_on_left else [False, None]),
+            pl.Series([value_on_left] * 2 + [not value_on_left] * 60),
+        ],
+        rechunk=False,
+    )
+    scalar_size = some.estimated_size()
+    if full_length:
+        some = some.new_from_index(0, mask.len())
+    left, right = (some, null) if value_on_left else (null, some)
+
+    result = left.zip_with(mask, right)
+    assert result.to_list() == [{"items": item}] * 4 + [{"items": None}] * 60
+    assert result.n_chunks() == 2
+    field = result.struct.field("items")
+    assert field.estimated_size() < 5 * scalar_size
+    chunks = field.get_chunks()
+    if isinstance(item, (str, bytes)):
+        buffers = [c.to_arrow(compat_level=pl.CompatLevel.newest()).buffers()[2] for c in chunks]
+        assert buffers[0].address == buffers[1].address
+        if full_length:
+            original = some.struct.field("items").to_arrow(compat_level=pl.CompatLevel.newest())
+            assert buffers[0].address == original.buffers()[2].address
+        assert field.to_arrow().buffers()[2].size == 4 * len(item)
+    elif full_length and item_dtype == pl.List(pl.Int64):
+        original = some.struct.field("items").to_arrow().values.buffers()[1]
+        assert chunks[0].to_arrow().values.buffers()[1].address == original.address
