@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["VendedCloud","VendedKeys"],"fn":["azure_host_of","has_prefix","is_below","without_secrets"],"struct":["VendedCredential","VendedScope","VendedStorage"]};
